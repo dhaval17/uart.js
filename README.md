@@ -58,6 +58,31 @@ if (result.best) {
 }
 ```
 
+Baud rate detection does not need the framing to be known: probe at 8N1 (`dataBitsList: [8], parityList: ['none']`).
+7-bit devices (7E1, 7O1, 7N1) put a parity or stop bit into bit 7 there; the analyzer recognises that pattern,
+scores the text on the low 7 bits, and sets `candidate.framingHint` (e.g. `{ dataBits: 7, parity: 'even' }`).
+
+### 2b. Detect Data Bits & Parity
+
+Once the baud rate is known, `detectFraming()` listens at 8N1 and infers the framing from bit statistics
+(7E1, 7O1, 7N1, 8N1, 8E1, 8O1), then re-captures with the detected settings to confirm. The device must be
+sending data during detection.
+
+```typescript
+import { detectFraming } from '@dhaval/uart.js';
+
+const framing = await detectFraming('/dev/ttyUSB0', { baudRate: 115200 });
+if (framing.detected) {
+  console.log(`${framing.dataBits} data bits, parity ${framing.parity} (${framing.confidence})`);
+  console.log(framing.reason);
+}
+```
+
+Stop bits cannot be detected from the receive side; 1 stop bit also receives 2-stop-bit data, so the result
+always reports 1. 8E1/8O1 detection relies on the OS discarding bytes with framing errors (as serialport does on
+Linux); the confirmation step raises those results from medium to high confidence. Virtual ports (socat, PTYs)
+have no physical framing, so detection only works on real hardware.
+
 ### 3. Read and Write Serial Data (`UartPort`)
 
 #### Option A: Command/Response Pattern (with Timeout Handling)

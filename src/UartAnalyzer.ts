@@ -7,7 +7,8 @@
  * to accurately identify active serial port configurations without manual guessing.
  */
 
-import { SerialPort } from 'serialport';
+import { captureSample } from './capture';
+import { analyzeFramingSample, framingEvidence } from './FramingDetector';
 import {
   AnalysisOptions,
   AnalysisProgress,
@@ -236,14 +237,10 @@ export class UartAnalyzer {
   }
 
   /**
-   * Helper method testing a single parameter permutation.
-   * Opens port, collects incoming data for the sample window, closes the port and scores the result.
-   *
-   * `testTimeoutMs` bounds the whole test (opening plus sampling); the `sampleTimeoutMs`
-   * window starts only once the port is open. The returned Promise never resolves while
-   * the port is still open, so the next combination can always lock the device.
+   * Helper method testing a single parameter permutation: captures a sample with
+   * those settings and scores it. Resolves `null` if nothing arrived.
    */
-  private testCombination(params: {
+  private async testCombination(params: {
     path: string;
     baudRate: number;
     dataBits: DataBits;
@@ -254,93 +251,8 @@ export class UartAnalyzer {
     minSampleBytes: number;
     binding?: any;
   }): Promise<UartCandidate | null> {
-    return new Promise((resolve) => {
-      // Create temporary SerialPort instance for test iteration.
-      // hupcl: false keeps DTR asserted on close, so boards that reset on DTR
-      // (Arduino, many ESP32 adapters) are not rebooted by every combination.
-      const port = new SerialPort({
-        path: params.path,
-        baudRate: params.baudRate,
-        dataBits: params.dataBits,
-        stopBits: params.stopBits,
-        parity: params.parity,
-        hupcl: false,
-        ...(params.binding ? { binding: params.binding } : {}),
-        autoOpen: false,
-      });
-
-      let bufferAcc = Buffer.alloc(0);
-      let isFinalized = false;
-      let isResolved = false;
-      let openPending = true;
-      let sampleTimer: NodeJS.Timeout | null = null;
-      let openGraceTimer: NodeJS.Timeout | null = null;
-
-      const done = (candidate: UartCandidate | null) => {
-        if (isResolved) return;
-        isResolved = true;
-        if (openGraceTimer) clearTimeout(openGraceTimer);
-        resolve(candidate);
-      };
-
-      // Listener to accumulate incoming binary bytes
-      const onData = (data: Buffer) => {
-        bufferAcc = Buffer.concat([bufferAcc, data]);
-        // Cap sample buffer size to latest 4096 bytes to avoid memory bloat
-        if (bufferAcc.length > 4096) {
-          bufferAcc = bufferAcc.subarray(bufferAcc.length - 4096);
-        }
-      };
-
-      // Serial errors end the sample early. This listener stays attached for the
-      // port's lifetime so a late error can never go unhandled.
-      const onError = () => finalize();
-
-      // Close the port (if open) and score whatever was collected
-      const finalize = () => {
-        if (isFinalized) return;
-        isFinalized = true;
-
-        clearTimeout(overallTimer);
-        if (sampleTimer) clearTimeout(sampleTimer);
-        port.removeListener('data', onData);
-
-        if (openPending) {
-          // open() has not called back yet. Wait for it, so the port can be closed before
-          // the next combination tries to lock the device; give up after a grace period.
-          openGraceTimer = setTimeout(() => done(null), params.testTimeoutMs);
-          return;
-        }
-        if (port.isOpen) {
-          port.close(() => done(scoreSample(bufferAcc, params)));
-        } else {
-          done(scoreSample(bufferAcc, params));
-        }
-      };
-
-      // Overall limit covering open + sampling, so a hanging open cannot stall the sweep
-      const overallTimer = setTimeout(finalize, params.testTimeoutMs);
-
-      port.on('data', onData);
-      port.on('error', onError);
-
-      // Open serial port for sampling
-      port.open((err) => {
-        openPending = false;
-        if (err) {
-          finalize();
-          done(null);
-          return;
-        }
-        if (isFinalized) {
-          // Timed out while opening: release the device, then report no candidate
-          port.close(() => done(null));
-          return;
-        }
-        // The sample window starts now that the port is actually open
-        sampleTimer = setTimeout(finalize, params.sampleTimeoutMs);
-      });
-    });
+    const sample = await captureSample(params);
+    return scoreSample(sample, params);
   }
 }
 
@@ -367,9 +279,15 @@ function scoreSample(
   // If no data was received during sample window, candidate is invalid
   if (buffer.length === 0) return null;
 
+  // Framing-aware scoring: 7-bit devices (7E1, 7O1, 7N1) read at 8 data bits put a parity or stop
+  // bit into bit 7, which would make good text look half unprintable. If bit 7 follows such a
+  // pattern, judge the text on the low 7 bits. Wrong-baud garbage has no pattern, so it gets no boost.
+  const sevenBit = params.dataBits === 8 && hasSevenBitSignature(buffer);
+  const scored = sevenBit ? Buffer.from(buffer.map((b) => b & 0x7f)) : buffer;
+
   // Calculate ASCII readability and entropy metrics
-  const { readableRatio, lineBreakRatio, sampleText } = calculateAsciiStats(buffer);
-  const entropy = calculateEntropy(buffer);
+  const { readableRatio, lineBreakRatio, sampleText } = calculateAsciiStats(scored);
+  const entropy = calculateEntropy(scored);
 
   // Entropy score component (lower entropy produces higher score, max entropy = 8.0)
   const entropyScore = 1 - Math.min(1, entropy / 8);
@@ -379,6 +297,16 @@ function scoreSample(
     Math.min(1, lineBreakRatio * 5) * 0.25 +
     entropyScore * 0.15;
   const confidence = Math.min(1, buffer.length / params.minSampleBytes);
+
+  // Report the framing the bits point to, if it is not what was captured with
+  let framingHint: UartCandidate['framingHint'];
+  if (params.dataBits === 8 && params.parity === 'none') {
+    const framing = analyzeFramingSample(buffer, params.minSampleBytes);
+    const plain = framing.dataBits === 8 && framing.parity === 'none';
+    if (framing.detected && !plain && framing.confidence !== 'low') {
+      framingHint = { dataBits: framing.dataBits, parity: framing.parity, confidence: framing.confidence };
+    }
+  }
 
   return {
     baudRate: params.baudRate,
@@ -390,7 +318,21 @@ function scoreSample(
     entropy,
     score: rawScore * confidence,
     sample: sampleText,
+    ...(framingHint ? { framingHint } : {}),
   };
+}
+
+/**
+ * True if bit 7 of the bytes behaves like a 7-bit frame's parity or stop bit: always set (7N1),
+ * or set in a mix of bytes but always matching even or odd parity of bits 0-6 (7E1 / 7O1).
+ * Requires some variety, so short repetitive patterns (typical of wrong baud rates) don't qualify.
+ */
+function hasSevenBitSignature(buffer: Buffer): boolean {
+  const ev = framingEvidence(buffer);
+  if (ev.distinctBytes < 12) return false;
+  if (ev.msbSetRatio >= 0.95) return true;
+  const bit7Mixed = ev.msbSetRatio > 0.05 && ev.msbSetRatio < 0.95;
+  return bit7Mixed && (ev.evenPopcountRatio >= 0.95 || ev.evenPopcountRatio <= 0.05);
 }
 
 /**

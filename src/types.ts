@@ -100,7 +100,7 @@ export interface UartCandidate {
   /** Parity mode tested for this candidate (e.g. 'none'). */
   parity: Parity;
 
-  /** Proportion of printable ASCII bytes in the sample (value ranges from 0.0 to 1.0). */
+  /** Proportion of printable ASCII bytes in the sample (0.0 to 1.0); judged on the low 7 bits when `framingHint` is 7-bit. */
   readableRatio: number;
 
   /** Proportion of line break bytes (\r, \n) in the sample (value ranges from 0.0 to 1.0). */
@@ -118,6 +118,17 @@ export interface UartCandidate {
 
   /** Preview snippet of up to the first 2048 characters decoded during sampling. */
   sample: string;
+
+  /**
+   * Framing the sample's bit pattern points to, when it differs from how it was captured
+   * (e.g. 7E1 data captured at 8N1). Readability is then scored on the low 7 bits, so 7-bit
+   * devices are found at the right baud rate even when probing at 8N1. Confirm with `detectFraming()`.
+   */
+  framingHint?: {
+    dataBits: DataBits;
+    parity: Parity;
+    confidence: FramingConfidence;
+  };
 }
 
 /**
@@ -233,4 +244,81 @@ export interface PortInfo {
 
   /** USB Product Identifier (PID) hex string. */
   productId?: string;
+}
+
+/** How sure a framing detection is. */
+export type FramingConfidence = 'high' | 'medium' | 'low';
+
+/** Bit statistics of a sample captured at 8N1, used to infer the sender's framing. */
+export interface FramingEvidence {
+  /** Number of bytes analyzed. */
+  bytes: number;
+  /** Number of distinct byte values (low variety makes parity patterns meaningless). */
+  distinctBytes: number;
+  /** Fraction of bytes with the top bit (bit 7) set. */
+  msbSetRatio: number;
+  /** Fraction of bytes with an even number of 1-bits. */
+  evenPopcountRatio: number;
+  /** Fraction of bytes that are printable ASCII once the top bit is ignored (meaningful for 7-bit framings). */
+  readableRatio7: number;
+  /** Fraction of bytes that are printable ASCII as received (meaningful for 8-bit framings). */
+  readableRatio8: number;
+}
+
+/** Outcome of `detectFraming()` / `analyzeFramingSample()`. */
+export interface FramingResult {
+  /** False if too little data arrived to judge; the other fields then hold the 8N1 default. */
+  detected: boolean;
+  /** Detected data bits (7 or 8). */
+  dataBits: DataBits;
+  /** Detected parity. */
+  parity: Parity;
+  /** Stop bits are not detectable from the receive side; always 1 (which also receives 2-stop-bit data). */
+  stopBits: StopBits;
+  confidence: FramingConfidence;
+  /** One-sentence explanation of the conclusion. */
+  reason: string;
+  /** Statistics from the 8N1 capture. */
+  evidence: FramingEvidence;
+  /** Result of re-capturing with the detected settings, when that step ran. */
+  confirmation?: {
+    bytes: number;
+    readableRatio: number;
+    evenPopcountRatio: number;
+    confirmed: boolean;
+  };
+  /** Preview of the received text decoded with the detected settings (up to 200 characters). */
+  sample: string;
+  /** Additional remarks (ambiguities, missing data, ...). */
+  notes: string[];
+}
+
+/** Progress of a framing detection. */
+export interface FramingProgress {
+  /** 'capture': sampling at 8N1. 'confirm': re-sampling with the detected settings. */
+  stage: 'capture' | 'confirm';
+  /** Framing being sampled, e.g. "8N1" or "7E1". */
+  framing: string;
+  /** Bytes received so far in this stage. */
+  bytes: number;
+}
+
+/** Options for `detectFraming()`. */
+export interface FramingDetectionOptions {
+  /** Baud rate the device uses (detect it first with `analyzeUart`). Required. */
+  baudRate: number;
+  /** Listening window per capture in milliseconds. Defaults to 3000ms. */
+  sampleTimeoutMs?: number;
+  /** Maximum time per capture, including opening the port. Defaults to sampleTimeoutMs + 2000. */
+  testTimeoutMs?: number;
+  /** A capture ends early once this many bytes arrive. Defaults to 2048. */
+  maxBytes?: number;
+  /** Minimum bytes needed to draw a conclusion. Defaults to 32. */
+  minBytes?: number;
+  /** Re-capture with the detected settings to confirm them. Defaults to true. */
+  confirm?: boolean;
+  /** Custom underlying binding backend (useful for testing with `@serialport/binding-mock`). */
+  binding?: any;
+  /** Called as captures progress. */
+  onProgress?: (progress: FramingProgress) => void;
 }

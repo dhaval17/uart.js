@@ -211,6 +211,58 @@ describe('UartAnalyzer class', () => {
       await port.close();
     });
 
+    describe('framing-aware scoring (probing at 8N1)', () => {
+      const LOG = Buffer.from(
+        'RaxWscStatus = 3 RaixWscStatus = 3\r\ni=12, one click\r\ngoahead: Start to monitor WSC Status...\r\n' +
+        '+********* LED In Progress\r\nwlan0: link up, channel 6\r\n'
+      );
+      const pop = (b: number) => b.toString(2).split('1').length - 1;
+      const as8N1 = {
+        '7E1': (t: Buffer) => Buffer.from(t.map((b) => b | ((pop(b) & 1) << 7))),
+        '7O1': (t: Buffer) => Buffer.from(t.map((b) => b | ((~pop(b) & 1) << 7))),
+      };
+      let seed = 11;
+      const garbage = (n: number) => Buffer.from(Array.from({ length: n }, () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % 256));
+      const sweep = (respond: (o: { baudRate: number }) => Buffer | null) => {
+        const { binding } = scriptedBinding({ respond });
+        return analyzeUart(SCRIPT_PATH, {
+          baudRates: [9600, 38400, 57600, 230400],
+          dataBitsList: [8],
+          parityList: ['none'],
+          testTimeoutMs: 300,
+          sampleTimeoutMs: 50,
+          earlyExitScore: 0.99,
+          binding,
+        });
+      };
+
+      for (const [name, parity] of [['7E1', 'even'], ['7O1', 'odd']] as const) {
+        it(`finds a ${name} device at the right baud rate and hints its framing`, async () => {
+          const result = await sweep((o) => (o.baudRate === 57600 ? as8N1[name](LOG) : garbage(120)));
+          assert.strictEqual(result.best?.baudRate, 57600);
+          assert.ok(result.best!.score > 0.7, `score ${result.best!.score}`);
+          assert.deepStrictEqual(result.best!.framingHint, { dataBits: 7, parity, confidence: 'high' });
+          assert.ok(result.best!.sample.startsWith('RaxWscStatus'), 'sample is decoded on 7 bits');
+          const runnerUp = result.candidates[1];
+          assert.ok(runnerUp.score < 0.5 && !runnerUp.framingHint, `garbage must not be boosted: ${runnerUp.score}`);
+        });
+      }
+
+      it('gives plain 8N1 text no framing hint', async () => {
+        const result = await sweep((o) => (o.baudRate === 57600 ? LOG : garbage(120)));
+        assert.strictEqual(result.best?.baudRate, 57600);
+        assert.strictEqual(result.best!.framingHint, undefined);
+      });
+
+      it('does not boost repetitive high-bit garbage (typical of a wrong baud rate)', async () => {
+        const highBits = Buffer.from(Array.from({ length: 200 }, (_, i) => [0xf0, 0xf8, 0xfc, 0xfe, 0xe0, 0xc0][i % 6]));
+        const result = await sweep((o) => (o.baudRate === 230400 ? highBits : null));
+        const c = result.candidates.find((x) => x.baudRate === 230400);
+        assert.ok(c && c.score < 0.4, `score ${c?.score}`);
+        assert.strictEqual(c!.framingHint, undefined);
+      });
+    });
+
     it('labels framing with the real parity letter', async () => {
       const { binding } = scriptedBinding({ respond: () => Buffer.from(TEXT) });
       const result = await analyzeUart(SCRIPT_PATH, {
