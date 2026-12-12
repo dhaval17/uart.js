@@ -90,4 +90,153 @@ describe('UartAnalyzer class', () => {
     assert.ok(streamOutput.includes('100.0%'));
     assert.ok(streamOutput.includes('Testing:'));
   });
+
+  describe('with a scripted device', () => {
+    const SCRIPT_PATH = '/dev/ttyMOCK_SCRIPTED';
+    const TEXT = 'boot: sensor ready\r\ntemp=21.5 hum=40\r\n';
+
+    /**
+     * Wraps MockBinding so each open can be delayed and can emit data depending on the
+     * framing being tested. Records the options every open was called with.
+     */
+    function scriptedBinding(opts: {
+      openDelayMs?: number;
+      dataDelayMs?: number;
+      respond: (o: { baudRate: number; parity?: string }) => Buffer | null;
+    }) {
+      const opened: any[] = [];
+      const binding = {
+        ...MockBinding,
+        list: () => MockBinding.list(),
+        async open(o: any) {
+          opened.push(o);
+          if (opts.openDelayMs) await new Promise((r) => setTimeout(r, opts.openDelayMs));
+          const port = await MockBinding.open(o);
+          const data = opts.respond(o);
+          if (data) {
+            setTimeout(() => {
+              if (port.isOpen) port.emitData(data);
+            }, opts.dataDelayMs ?? 5);
+          }
+          return port;
+        },
+      };
+      return { binding, opened };
+    }
+
+    beforeEach(() => {
+      MockBinding.createPort(SCRIPT_PATH, { echo: false, record: false });
+    });
+
+    it('finds the baud rate that produces readable text', async () => {
+      const { binding } = scriptedBinding({
+        respond: (o) => (o.baudRate === 115200 ? Buffer.from(TEXT) : Buffer.from([0xf0, 0x8c, 0x13, 0xfe, 0x99])),
+      });
+      const result = await analyzeUart(SCRIPT_PATH, {
+        baudRates: [9600, 115200],
+        dataBitsList: [8],
+        parityList: ['none'],
+        testTimeoutMs: 300,
+        sampleTimeoutMs: 50,
+        binding,
+      });
+      assert.strictEqual(result.best?.baudRate, 115200);
+      assert.ok(result.best!.score > 0.7, `score ${result.best!.score}`);
+      assert.ok(result.best!.sample.includes('sensor ready'));
+    });
+
+    it('does not let a few stray bytes trigger an early exit', async () => {
+      const { binding } = scriptedBinding({
+        // Wrong baud rate yields a lone "\n": a perfect raw score on one byte
+        respond: (o) => (o.baudRate === 115200 ? Buffer.from(TEXT) : Buffer.from('\n')),
+      });
+      const result = await analyzeUart(SCRIPT_PATH, {
+        baudRates: [9600, 115200],
+        dataBitsList: [8],
+        parityList: ['none'],
+        testTimeoutMs: 300,
+        sampleTimeoutMs: 50,
+        binding,
+      });
+      assert.strictEqual(result.best?.baudRate, 115200);
+      const stray = result.candidates.find((c) => c.baudRate === 9600);
+      assert.ok(stray && stray.score < 0.1, `stray score ${stray?.score}`);
+    });
+
+    it('opens every test port with hupcl disabled so DTR-reset boards are not rebooted', async () => {
+      const { binding, opened } = scriptedBinding({ respond: () => null });
+      await analyzeUart(SCRIPT_PATH, {
+        baudRates: [9600, 115200],
+        dataBitsList: [8],
+        parityList: ['none'],
+        testTimeoutMs: 100,
+        sampleTimeoutMs: 20,
+        binding,
+      });
+      assert.strictEqual(opened.length, 2);
+      assert.ok(opened.every((o) => o.hupcl === false));
+    });
+
+    it('starts the sample window only after the port has opened', async () => {
+      const { binding } = scriptedBinding({
+        openDelayMs: 80,
+        dataDelayMs: 10,
+        respond: () => Buffer.from(TEXT),
+      });
+      const result = await analyzeUart(SCRIPT_PATH, {
+        baudRates: [115200],
+        dataBitsList: [8],
+        parityList: ['none'],
+        testTimeoutMs: 500,
+        sampleTimeoutMs: 50, // shorter than the open delay
+        binding,
+      });
+      assert.strictEqual(result.best?.baudRate, 115200);
+    });
+
+    it('releases the device when a test times out while opening', async () => {
+      const { binding, opened } = scriptedBinding({ openDelayMs: 80, respond: () => null });
+      await analyzeUart(SCRIPT_PATH, {
+        baudRates: [9600, 19200, 115200],
+        dataBitsList: [8],
+        parityList: ['none'],
+        testTimeoutMs: 30, // fires before every open completes
+        sampleTimeoutMs: 20,
+        binding,
+      });
+      assert.strictEqual(opened.length, 3);
+
+      // Nothing may be left holding the lock
+      const port = await MockBinding.open({ path: SCRIPT_PATH, baudRate: 9600 });
+      await port.close();
+    });
+
+    it('labels framing with the real parity letter', async () => {
+      const { binding } = scriptedBinding({ respond: () => Buffer.from(TEXT) });
+      const result = await analyzeUart(SCRIPT_PATH, {
+        baudRates: [115200],
+        dataBitsList: [7],
+        parityList: ['even'],
+        earlyExitScore: 0.5,
+        testTimeoutMs: 300,
+        sampleTimeoutMs: 50,
+        binding,
+      });
+      assert.ok(result.notes.some((n) => n.includes('7E1')), result.notes.join('\n'));
+    });
+  });
+
+  it('tests only 1 stop bit by default', async () => {
+    let total = 0;
+    await analyzeUart(MOCK_PATH, {
+      baudRates: [9600],
+      testTimeoutMs: 20,
+      sampleTimeoutMs: 10,
+      binding: MockBinding,
+      onProgress: (p) => {
+        total = p.total;
+      },
+    });
+    assert.strictEqual(total, 6); // 1 baud x 2 data bits x 1 stop bit x 3 parities
+  });
 });

@@ -41,13 +41,11 @@ export class UartAnalyzer {
     const filledBar = '█'.repeat(filledLength);
     const emptyBar = '░'.repeat(emptyLength);
 
-    const parityShort = (currentConfig.parity ?? 'none')[0].toUpperCase();
-    const configStr = `${currentConfig.baudRate} ${currentConfig.dataBits}${parityShort}${currentConfig.stopBits}`;
+    const configStr = `${currentConfig.baudRate} ${formatFraming(currentConfig)}`;
 
     let bestStr = '';
     if (bestCandidate) {
-      const bestParityShort = bestCandidate.parity[0].toUpperCase();
-      bestStr = ` | Best: ${bestCandidate.baudRate} ${bestCandidate.dataBits}${bestParityShort}${bestCandidate.stopBits} (${bestCandidate.score.toFixed(2)})`;
+      bestStr = ` | Best: ${bestCandidate.baudRate} ${formatFraming(bestCandidate)} (${bestCandidate.score.toFixed(2)})`;
     }
 
     return `[${filledBar}${emptyBar}] ${percentage.toFixed(1)}% (${current}/${total}) | Testing: ${configStr}${bestStr}`;
@@ -98,12 +96,14 @@ export class UartAnalyzer {
     // Extract user options or assign standard defaults
     const baudRates = options?.baudRates ?? COMMON_BAUD_RATES;
     const dataBitsList: DataBits[] = options?.dataBitsList ?? [8, 7];
-    const stopBitsList: StopBits[] = options?.stopBitsList ?? [1, 2];
+    // Stop bits are rarely distinguishable from the receive side, so only 1 is tested by default
+    const stopBitsList: StopBits[] = options?.stopBitsList ?? [1];
     const parityList: Parity[] = options?.parityList ?? ['none', 'even', 'odd'];
 
     const testTimeoutMs = options?.testTimeoutMs ?? 1000;
     const sampleTimeoutMs = options?.sampleTimeoutMs ?? 600;
     const earlyExitScore = options?.earlyExitScore ?? 0.85;
+    const minSampleBytes = Math.max(1, options?.minSampleBytes ?? 16);
 
     const showProgressBar = options?.showProgressBar ?? false;
     const progressStream = options?.progressStream ?? process.stdout;
@@ -173,6 +173,7 @@ export class UartAnalyzer {
                 parity,
                 testTimeoutMs,
                 sampleTimeoutMs,
+                minSampleBytes,
                 binding: options?.binding,
               });
 
@@ -187,7 +188,7 @@ export class UartAnalyzer {
                 if (candidate.score >= earlyExitScore) {
                   const sorted = candidates.sort((a, b) => b.score - a.score);
                   notes.push(
-                    `Early exit triggered: found strong candidate (${candidate.baudRate} baud, ${candidate.dataBits}N${candidate.stopBits}, parity: ${candidate.parity}) with score ${candidate.score.toFixed(2)}.`
+                    `Early exit triggered: found strong candidate (${candidate.baudRate} baud, ${formatFraming(candidate)}, parity: ${candidate.parity}) with score ${candidate.score.toFixed(2)}.`
                   );
                   updateProgress(currentConfig, true);
                   return {
@@ -236,7 +237,11 @@ export class UartAnalyzer {
 
   /**
    * Helper method testing a single parameter permutation.
-   * Opens port, collects incoming data for sample duration, and scores the result.
+   * Opens port, collects incoming data for the sample window, closes the port and scores the result.
+   *
+   * `testTimeoutMs` bounds the whole test (opening plus sampling); the `sampleTimeoutMs`
+   * window starts only once the port is open. The returned Promise never resolves while
+   * the port is still open, so the next combination can always lock the device.
    */
   private testCombination(params: {
     path: string;
@@ -246,32 +251,37 @@ export class UartAnalyzer {
     parity: Parity;
     testTimeoutMs: number;
     sampleTimeoutMs: number;
+    minSampleBytes: number;
     binding?: any;
   }): Promise<UartCandidate | null> {
     return new Promise((resolve) => {
-      // Create temporary SerialPort instance for test iteration
+      // Create temporary SerialPort instance for test iteration.
+      // hupcl: false keeps DTR asserted on close, so boards that reset on DTR
+      // (Arduino, many ESP32 adapters) are not rebooted by every combination.
       const port = new SerialPort({
         path: params.path,
         baudRate: params.baudRate,
         dataBits: params.dataBits,
         stopBits: params.stopBits,
         parity: params.parity,
+        hupcl: false,
         ...(params.binding ? { binding: params.binding } : {}),
         autoOpen: false,
       });
 
       let bufferAcc = Buffer.alloc(0);
       let isFinalized = false;
+      let isResolved = false;
+      let openPending = true;
+      let sampleTimer: NodeJS.Timeout | null = null;
+      let openGraceTimer: NodeJS.Timeout | null = null;
 
-      // Overall safety timer preventing hanging test calls
-      const overallTimer = setTimeout(() => {
-        finalize();
-      }, params.testTimeoutMs);
-
-      // Sampling timer defining maximum duration to accumulate data bytes
-      const sampleTimer = setTimeout(() => {
-        finalize();
-      }, params.sampleTimeoutMs);
+      const done = (candidate: UartCandidate | null) => {
+        if (isResolved) return;
+        isResolved = true;
+        if (openGraceTimer) clearTimeout(openGraceTimer);
+        resolve(candidate);
+      };
 
       // Listener to accumulate incoming binary bytes
       const onData = (data: Buffer) => {
@@ -282,79 +292,105 @@ export class UartAnalyzer {
         }
       };
 
-      // Listener for serial errors during sampling
-      const onError = () => {
-        finalize();
-      };
+      // Serial errors end the sample early. This listener stays attached for the
+      // port's lifetime so a late error can never go unhandled.
+      const onError = () => finalize();
 
-      // Cleanup and candidate evaluation function
+      // Close the port (if open) and score whatever was collected
       const finalize = () => {
         if (isFinalized) return;
         isFinalized = true;
 
         clearTimeout(overallTimer);
-        clearTimeout(sampleTimer);
-
+        if (sampleTimer) clearTimeout(sampleTimer);
         port.removeListener('data', onData);
-        port.removeListener('error', onError);
 
-        const closePort = () => {
-          // If no data was received during sample window, candidate is invalid
-          if (bufferAcc.length === 0) {
-            resolve(null);
-            return;
-          }
-
-          // Calculate ASCII readability and entropy metrics
-          const { readableRatio, lineBreakRatio, sampleText } = calculateAsciiStats(bufferAcc);
-          const entropy = calculateEntropy(bufferAcc);
-
-          // Calculate entropy score component (lower entropy produces higher score, max entropy = 8.0)
-          const entropyScore = 1 - Math.min(1, entropy / 8);
-
-          // Weighted scoring formula:
-          // - 60% weight on printable ASCII character ratio
-          // - 25% weight on presence of line breaks (\r, \n)
-          // - 15% weight on low Shannon entropy (predictable structure vs random noise)
-          const score =
-            readableRatio * 0.6 +
-            Math.min(1, lineBreakRatio * 5) * 0.25 +
-            entropyScore * 0.15;
-
-          resolve({
-            baudRate: params.baudRate,
-            dataBits: params.dataBits,
-            stopBits: params.stopBits,
-            parity: params.parity,
-            readableRatio,
-            lineBreakRatio,
-            entropy,
-            score,
-            sample: sampleText,
-          });
-        };
-
-        // Close temporary port safely
+        if (openPending) {
+          // open() has not called back yet. Wait for it, so the port can be closed before
+          // the next combination tries to lock the device; give up after a grace period.
+          openGraceTimer = setTimeout(() => done(null), params.testTimeoutMs);
+          return;
+        }
         if (port.isOpen) {
-          port.close(() => closePort());
+          port.close(() => done(scoreSample(bufferAcc, params)));
         } else {
-          closePort();
+          done(scoreSample(bufferAcc, params));
         }
       };
+
+      // Overall limit covering open + sampling, so a hanging open cannot stall the sweep
+      const overallTimer = setTimeout(finalize, params.testTimeoutMs);
 
       port.on('data', onData);
       port.on('error', onError);
 
       // Open serial port for sampling
       port.open((err) => {
+        openPending = false;
         if (err) {
-          clearTimeout(overallTimer);
-          clearTimeout(sampleTimer);
-          resolve(null);
+          finalize();
+          done(null);
+          return;
         }
+        if (isFinalized) {
+          // Timed out while opening: release the device, then report no candidate
+          port.close(() => done(null));
+          return;
+        }
+        // The sample window starts now that the port is actually open
+        sampleTimer = setTimeout(finalize, params.sampleTimeoutMs);
       });
     });
   }
+}
+
+/** Formats framing as e.g. "8N1", "7E1", "8O2". */
+function formatFraming(config: { dataBits: DataBits; stopBits: StopBits; parity: Parity }): string {
+  return `${config.dataBits}${config.parity[0].toUpperCase()}${config.stopBits}`;
+}
+
+/**
+ * Scores a captured sample for one parameter combination, or returns `null` if nothing arrived.
+ *
+ * Weighted scoring formula:
+ * - 60% weight on printable ASCII byte ratio
+ * - 25% weight on presence of line breaks (\r, \n)
+ * - 15% weight on low Shannon entropy (predictable structure vs random noise)
+ *
+ * The result is then scaled by `min(1, bytes / minSampleBytes)`: a handful of bytes (typical
+ * of a wrong baud rate) is weak evidence and must not win or trigger an early exit.
+ */
+function scoreSample(
+  buffer: Buffer,
+  params: { baudRate: number; dataBits: DataBits; stopBits: StopBits; parity: Parity; minSampleBytes: number }
+): UartCandidate | null {
+  // If no data was received during sample window, candidate is invalid
+  if (buffer.length === 0) return null;
+
+  // Calculate ASCII readability and entropy metrics
+  const { readableRatio, lineBreakRatio, sampleText } = calculateAsciiStats(buffer);
+  const entropy = calculateEntropy(buffer);
+
+  // Entropy score component (lower entropy produces higher score, max entropy = 8.0)
+  const entropyScore = 1 - Math.min(1, entropy / 8);
+
+  const rawScore =
+    readableRatio * 0.6 +
+    Math.min(1, lineBreakRatio * 5) * 0.25 +
+    entropyScore * 0.15;
+  const confidence = Math.min(1, buffer.length / params.minSampleBytes);
+
+  return {
+    baudRate: params.baudRate,
+    dataBits: params.dataBits,
+    stopBits: params.stopBits,
+    parity: params.parity,
+    readableRatio,
+    lineBreakRatio,
+    entropy,
+    score: rawScore * confidence,
+    sample: sampleText,
+  };
 }
 
 /**

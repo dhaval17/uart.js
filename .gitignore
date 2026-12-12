@@ -143,3 +143,7 @@ vite.config.ts.timestamp-*
 .vite/
 
 simulate.sh
+
+# Compiled test output (tests run from .ts via tsx)
+test/**/*.js
+test/**/*.d.ts

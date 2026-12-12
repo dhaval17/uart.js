@@ -103,31 +103,30 @@ export function calculateAsciiStats(buffer: Buffer): {
     return { readableRatio: 0, lineBreakRatio: 0, sampleText: '' };
   }
 
-  // Decode buffer bytes into UTF-8 text string
-  const str = buffer.toString('utf8');
-  const len = str.length;
+  // Inspect raw bytes rather than decoded characters: decoding as UTF-8 would merge
+  // multi-byte sequences and replace invalid bytes, skewing the ratios.
+  const len = buffer.length;
   let printableCount = 0;
   let lineBreakCount = 0;
 
-  // Inspect each character code in decoded string
   for (let i = 0; i < len; i++) {
-    const code = str.charCodeAt(i);
+    const code = buffer[i];
     
     // Count carriage return (\r: 13) and line feed (\n: 10)
     if (code === 10 || code === 13) lineBreakCount++;
 
-    // Check if character code falls within printable ASCII range (0x20-0x7E) or whitespace (\t, \n, \r)
+    // Check if byte falls within printable ASCII range (0x20-0x7E) or whitespace (\t, \n, \r)
     if ((code >= 0x20 && code <= 0x7E) || code === 9 || code === 10 || code === 13) {
       printableCount++;
     }
   }
 
   return {
-    // Ratio of printable ASCII characters relative to total decoded length
-    readableRatio: len === 0 ? 0 : printableCount / len,
-    // Ratio of line break control characters relative to total length
-    lineBreakRatio: len === 0 ? 0 : lineBreakCount / len,
+    // Ratio of printable ASCII bytes relative to total byte count
+    readableRatio: printableCount / len,
+    // Ratio of line break bytes relative to total byte count
+    lineBreakRatio: lineBreakCount / len,
     // Truncate text sample preview to a maximum of 2048 characters
-    sampleText: str.slice(0, 2048),
+    sampleText: buffer.toString('utf8').slice(0, 2048),
   };
 }

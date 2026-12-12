@@ -54,7 +54,7 @@ const result = await analyzeUart('/dev/ttyUSB0', {
 });
 
 if (result.best) {
-  console.log(`Best configuration found: ${result.best.baudRate} baud, ${result.best.dataBits}N${result.best.stopBits}`);
+  console.log(`Best configuration found: ${result.best.baudRate} baud, ${result.best.dataBits}${result.best.parity[0].toUpperCase()}${result.best.stopBits}`);
 }
 ```
 

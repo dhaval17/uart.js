@@ -38,4 +38,16 @@ describe('utils module', () => {
     assert.ok(COMMON_BAUD_RATES.includes(115200));
     assert.ok(COMMON_BAUD_RATES.includes(9600));
   });
+
+  it('computes ASCII ratios over raw bytes, not decoded characters', () => {
+    // "A€": 1 printable byte out of 4 (the euro sign is 3 bytes in UTF-8)
+    const stats = calculateAsciiStats(Buffer.from([0x41, 0xe2, 0x82, 0xac]));
+    assert.strictEqual(stats.readableRatio, 0.25);
+    assert.strictEqual(stats.sampleText, 'A€');
+
+    // Invalid UTF-8 bytes each count individually
+    const garbage = calculateAsciiStats(Buffer.from([0xff, 0xfe, 0x41, 0x0a]));
+    assert.strictEqual(garbage.readableRatio, 0.5);
+    assert.strictEqual(garbage.lineBreakRatio, 0.25);
+  });
 });

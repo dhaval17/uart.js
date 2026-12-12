@@ -27,7 +27,7 @@ async function main() {
 
     console.log('   Analysis notes:', analysis.notes);
     if (analysis.best) {
-      console.log(`   Recommended config: ${analysis.best.baudRate} baud, ${analysis.best.dataBits}N${analysis.best.stopBits}, parity: ${analysis.best.parity}`);
+      console.log(`   Recommended config: ${analysis.best.baudRate} baud, ${analysis.best.dataBits}${analysis.best.parity[0].toUpperCase()}${analysis.best.stopBits}, parity: ${analysis.best.parity}`);
     }
 
     // 3. Instantiate UartPort with recommended configuration

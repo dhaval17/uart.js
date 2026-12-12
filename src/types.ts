@@ -100,10 +100,10 @@ export interface UartCandidate {
   /** Parity mode tested for this candidate (e.g. 'none'). */
   parity: Parity;
 
-  /** Proportion of printable ASCII characters detected in the sample (value ranges from 0.0 to 1.0). */
+  /** Proportion of printable ASCII bytes in the sample (value ranges from 0.0 to 1.0). */
   readableRatio: number;
 
-  /** Proportion of line breaks (\r, \n) detected in the sample (value ranges from 0.0 to 1.0). */
+  /** Proportion of line break bytes (\r, \n) in the sample (value ranges from 0.0 to 1.0). */
   lineBreakRatio: number;
 
   /** Shannon entropy measurement of the sampled payload (bits per byte, ranges from 0.0 to 8.0). */
@@ -111,7 +111,8 @@ export interface UartCandidate {
 
   /** 
    * Overall calculated probability score (0.0 to 1.0).
-   * Weighted combination of readable ASCII (60%), line breaks (25%), and low entropy (15%).
+   * Weighted combination of readable ASCII (60%), line breaks (25%), and low entropy (15%),
+   * scaled down for samples shorter than `minSampleBytes`.
    */
   score: number;
 
@@ -154,17 +155,26 @@ export interface AnalysisOptions {
   /** List of data bit sizes to test. Defaults to `[8, 7]`. */
   dataBitsList?: DataBits[];
 
-  /** List of stop bit lengths to test. Defaults to `[1, 2]`. */
+  /**
+   * List of stop bit lengths to test. Defaults to `[1]`: a receiver generally cannot tell
+   * 1 from 2 stop bits, so testing both doubles the sweep time for little benefit.
+   */
   stopBitsList?: StopBits[];
 
   /** List of parity modes to test. Defaults to `['none', 'even', 'odd']`. */
   parityList?: Parity[];
 
-  /** Total timeout allowance per parameter test in milliseconds. Defaults to 1000ms. */
+  /** Maximum time per parameter test, covering port opening and sampling, in milliseconds. Defaults to 1000ms. */
   testTimeoutMs?: number;
 
-  /** Window duration in milliseconds to accumulate incoming serial data per test iteration. Defaults to 600ms. */
+  /** Window in milliseconds to accumulate incoming serial data, starting once the port is open. Defaults to 600ms. */
   sampleTimeoutMs?: number;
+
+  /**
+   * Number of bytes a sample needs for full confidence. Smaller samples have their score scaled
+   * down proportionally, so a few stray bytes cannot win or trigger an early exit. Defaults to 16.
+   */
+  minSampleBytes?: number;
 
   /** Score threshold (0.0 to 1.0). If a candidate exceeds this score, analysis halts immediately. Defaults to 0.85. */
   earlyExitScore?: number;
