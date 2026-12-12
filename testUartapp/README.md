@@ -18,6 +18,13 @@ This application consists of two main scripts:
 - **`socat`**: Utility required for creating virtual serial port pairs on Linux/macOS.
   - Linux (Debian/Ubuntu): `sudo apt install socat`
   - macOS: `brew install socat`
+- **Dependencies installed** in both the repository root and this directory:
+  ```bash
+  npm install            # in the repository root
+  cd testUartapp && npm install
+  ```
+
+> **Local library:** `@dhaval/uart.js` is installed from the parent directory (`file:..`), not from npm, so this app always exercises your working copy. `npm run start` and `npm run responder` rebuild the library (`npm run build:lib`) before running.
 
 ---
 

@@ -2,16 +2,19 @@
   "name": "testuartapp",
   "version": "1.0.0",
   "type": "module",
-  "description": "",
+  "description": "Manual test app for @dhaval/uart.js, using the local library source",
   "main": "index.js",
   "scripts": {
+    "build:lib": "npm --prefix .. run build",
+    "prestart": "npm run build:lib",
     "start": "node index.js",
+    "preresponder": "npm run build:lib",
     "responder": "node responder.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "@dhaval/uart.js": "^1.1.0"
+    "@dhaval/uart.js": "file:.."
   }
 }
